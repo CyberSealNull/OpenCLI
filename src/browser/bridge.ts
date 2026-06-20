@@ -6,8 +6,9 @@ import type { ChildProcess } from 'node:child_process';
 import type { IPage } from '../types.js';
 import type { IBrowserFactory } from '../runtime.js';
 import { Page } from './page.js';
+import { CDPBridge } from './cdp.js';
 import { getDaemonHealth, requestDaemonShutdown } from './daemon-client.js';
-import { DEFAULT_DAEMON_PORT } from '../constants.js';
+import { DEFAULT_DAEMON_PORT, DEFAULT_CDP_ENDPOINT } from '../constants.js';
 import { BrowserConnectError } from '../errors.js';
 import { PKG_VERSION } from '../version.js';
 import { resolveProfileContextId } from './profile.js';
@@ -17,19 +18,61 @@ const DAEMON_SPAWN_TIMEOUT = 10000; // 10s to wait for daemon + extension
 
 export type BrowserBridgeState = 'idle' | 'connecting' | 'connected' | 'closing' | 'closed';
 
+/** Which transport backs the active page. */
+export type BrowserTransport = 'extension' | 'cdp';
+
+/**
+ * Options for BrowserBridge.connect(). Superset of IBrowserFactory's connect
+ * options plus the direct-CDP fallback controls.
+ */
+export interface BrowserConnectOpts {
+  timeout?: number;
+  session?: string;
+  cdpEndpoint?: string;
+  /**
+   * Enable the direct-CDP fallback when the extension is unavailable.
+   * Default: on. Set false (or OPENCLI_CDP_FALLBACK=0) to force the
+   * extension-only path (e.g. for diagnostics).
+   */
+  cdpFallback?: boolean;
+  contextId?: string;
+  idleTimeout?: number;
+  windowMode?: 'foreground' | 'background';
+  surface?: 'browser' | 'adapter';
+  siteSession?: 'ephemeral' | 'persistent';
+}
+
 /**
  * Browser factory: manages daemon lifecycle and provides IPage instances.
+ *
+ * Primary transport is the Chrome extension (via the local daemon). When the
+ * extension is unavailable (not installed / disabled / crashed) the bridge
+ * transparently degrades to a direct CDP connection (Chrome
+ * --remote-debugging-port, default 9222) so browser commands keep working.
  */
 export class BrowserBridge implements IBrowserFactory {
   private _state: BrowserBridgeState = 'idle';
-  private _page: Page | null = null;
+  private _page: IPage | null = null;
   private _daemonProc: ChildProcess | null = null;
+  private _cdpBridge: CDPBridge | null = null;
+  private _transport: BrowserTransport = 'extension';
+  private _cdpEndpoint: string | null = null;
 
   get state(): BrowserBridgeState {
     return this._state;
   }
 
-  async connect(opts: { timeout?: number; session?: string; idleTimeout?: number; contextId?: string; windowMode?: 'foreground' | 'background'; surface?: 'browser' | 'adapter'; siteSession?: 'ephemeral' | 'persistent' } = {}): Promise<IPage> {
+  /** Transport backing the active page: 'extension' (default) or 'cdp' (9222 fallback). */
+  get transport(): BrowserTransport {
+    return this._transport;
+  }
+
+  /** CDP endpoint in use when transport === 'cdp', else null. */
+  get cdpEndpoint(): string | null {
+    return this._cdpEndpoint;
+  }
+
+  async connect(opts: BrowserConnectOpts = {}): Promise<IPage> {
     if (this._state === 'connected' && this._page) return this._page;
     if (this._state === 'connecting') throw new Error('Already connecting');
     if (this._state === 'closing') throw new Error('Session is closing');
@@ -39,9 +82,28 @@ export class BrowserBridge implements IBrowserFactory {
 
     try {
       const contextId = opts.contextId ?? resolveProfileContextId();
-      await this._ensureDaemon(opts.timeout, contextId);
       if (!opts.session?.trim()) throw new Error('Browser session is required');
+
+      try {
+        await this._ensureDaemon(opts.timeout, contextId);
+      } catch (err) {
+        // Extension unavailable (not installed / disabled / crashed) → try the
+        // direct-CDP fallback before giving up, so browser commands keep working.
+        if (
+          cdpFallbackEnabled(opts)
+          && err instanceof BrowserConnectError
+          && err.kind === 'extension-not-connected'
+        ) {
+          this._page = await this._connectCdpFallback(opts, err);
+          this._transport = 'cdp';
+          this._state = 'connected';
+          return this._page;
+        }
+        throw err;
+      }
+
       this._page = new Page(opts.session.trim(), opts.idleTimeout, contextId, opts.windowMode, opts.surface, opts.siteSession);
+      this._transport = 'extension';
       this._state = 'connected';
       return this._page;
     } catch (err) {
@@ -50,12 +112,53 @@ export class BrowserBridge implements IBrowserFactory {
     }
   }
 
+  /**
+   * Connect to Chrome directly over CDP (the extension's --remote-debugging-port)
+   * as a fallback when the extension bridge is unavailable. Returns an IPage
+   * backed by the existing CDPBridge so downstream command code is unchanged.
+   */
+  private async _connectCdpFallback(opts: BrowserConnectOpts, extensionError: BrowserConnectError): Promise<IPage> {
+    const endpoint = resolveCdpEndpoint(opts);
+    if (!(await probeCdpEndpoint(endpoint))) {
+      throw new BrowserConnectError(
+        extensionError.message,
+        `${extensionError.hint ? extensionError.hint + '\n\n' : ''}`
+        + `Direct-CDP fallback is also unavailable: no Chrome reachable at ${endpoint}.\n`
+        + `Enable it by launching Chrome with --remote-debugging-port=9222 --remote-allow-origins=*, `
+        + `or point OPENCLI_CDP_ENDPOINT at a running endpoint.`,
+        'extension-not-connected',
+      );
+    }
+
+    const cdp = new CDPBridge();
+    this._cdpBridge = cdp;
+    this._cdpEndpoint = endpoint;
+    const page = await cdp.connect({
+      timeout: opts.timeout,
+      session: opts.session,
+      cdpEndpoint: endpoint,
+      contextId: opts.contextId,
+      idleTimeout: opts.idleTimeout,
+      windowMode: opts.windowMode,
+      surface: opts.surface,
+      siteSession: opts.siteSession,
+    });
+    emitCdpFallbackNotice(endpoint);
+    return page;
+  }
+
   async close(): Promise<void> {
     if (this._state === 'closed') return;
     this._state = 'closing';
     // We don't kill the daemon — it's persistent.
-    // Just clean up our reference.
+    // Tear down the CDP fallback connection (if any) and clean up our reference.
+    if (this._cdpBridge) {
+      await this._cdpBridge.close().catch(() => {});
+      this._cdpBridge = null;
+    }
     this._page = null;
+    this._transport = 'extension';
+    this._cdpEndpoint = null;
     this._state = 'closed';
   }
 
@@ -225,5 +328,49 @@ export class BrowserBridge implements IBrowserFactory {
       if (h.state === 'ready') return true;
     }
     return false;
+  }
+}
+
+/** Whether the direct-CDP fallback should be attempted for this connect call. */
+export function cdpFallbackEnabled(opts: BrowserConnectOpts): boolean {
+  if (opts.cdpFallback === false) return false;
+  if (opts.cdpFallback === true) return true;
+  return process.env.OPENCLI_CDP_FALLBACK !== '0';
+}
+
+/** Resolve the CDP endpoint for the fallback: explicit opt > OPENCLI_CDP_ENDPOINT > default (9222). */
+export function resolveCdpEndpoint(opts: { cdpEndpoint?: string } = {}): string {
+  const raw = opts.cdpEndpoint ?? process.env.OPENCLI_CDP_ENDPOINT ?? DEFAULT_CDP_ENDPOINT;
+  return raw.trim().replace(/\/+$/, '');
+}
+
+/**
+ * Quick reachability probe for a Chrome DevTools endpoint via /json/version.
+ * Returns false on any error or timeout so callers can fall through cleanly.
+ */
+export async function probeCdpEndpoint(endpoint: string, timeoutMs = 1500): Promise<boolean> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(`${endpoint}/json/version`, { signal: controller.signal });
+    return res.ok;
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+let cdpFallbackNoticeShown = false;
+/** One-time stderr notice that the bridge degraded to direct-CDP (9222) mode. */
+function emitCdpFallbackNotice(endpoint: string): void {
+  if (cdpFallbackNoticeShown) return;
+  cdpFallbackNoticeShown = true;
+  if (process.env.OPENCLI_VERBOSE || process.stderr.isTTY) {
+    process.stderr.write(
+      `⚠️  OpenCLI: browser extension not connected — falling back to direct CDP at ${endpoint} (9222 mode).\n`
+      + `   navigate / eval / screenshot / cookies / network-capture work in this mode; multi-tab\n`
+      + `   management and owned-window isolation are limited. Install or enable the extension for full features.\n`,
+    );
   }
 }

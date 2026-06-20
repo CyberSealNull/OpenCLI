@@ -85,6 +85,9 @@ export async function checkConnectivity(opts?: { timeout?: number }): Promise<Co
       timeout: opts?.timeout ?? DOCTOR_LIVE_TIMEOUT_SECONDS,
       session: DOCTOR_SESSION,
       surface: 'browser',
+      // Doctor diagnoses the extension/daemon path specifically; don't let the
+      // direct-CDP fallback mask a broken extension in the connectivity check.
+      cdpFallback: false,
     });
     try {
       // Try a simple eval to verify end-to-end connectivity.

@@ -5,6 +5,14 @@
 /** Default daemon port for HTTP/WebSocket communication with browser extension */
 export const DEFAULT_DAEMON_PORT = 19825;
 
+/**
+ * Default Chrome DevTools Protocol endpoint for the direct-CDP fallback.
+ * Used when the browser extension is unavailable (not installed / disabled /
+ * crashed) and BrowserBridge degrades to driving Chrome over its
+ * --remote-debugging-port. Overridable via OPENCLI_CDP_ENDPOINT.
+ */
+export const DEFAULT_CDP_ENDPOINT = 'http://127.0.0.1:9222';
+
 
 /** URL query params that are volatile/ephemeral and should be stripped from patterns */
 export const VOLATILE_PARAMS = new Set([
