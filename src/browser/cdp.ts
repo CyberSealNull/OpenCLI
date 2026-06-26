@@ -52,6 +52,10 @@ export class CDPBridge implements IBrowserFactory {
   private _idCounter = 0;
   private _pending = new Map<number, { resolve: (val: unknown) => void; reject: (err: Error) => void; timer: ReturnType<typeof setTimeout> }>();
   private _eventListeners = new Map<string, Set<(params: unknown) => void>>();
+  // Phase-2 #1: when we create our own dedicated tab, track it so close() can
+  // close it instead of leaking a tab on the user's Chrome.
+  private _ownedTargetId: string | null = null;
+  private _cdpHttpBase: string | null = null;
 
   async connect(opts?: { timeout?: number; session?: string; cdpEndpoint?: string; contextId?: string; idleTimeout?: number; windowMode?: 'foreground' | 'background'; surface?: 'browser' | 'adapter'; siteSession?: 'ephemeral' | 'persistent' }): Promise<IPage> {
     if (this._ws) throw new Error('CDPBridge is already connected. Call close() before reconnecting.');
@@ -61,12 +65,31 @@ export class CDPBridge implements IBrowserFactory {
 
     let wsUrl = endpoint;
     if (endpoint.startsWith('http')) {
-      const targets = await fetchJsonDirect(`${endpoint.replace(/\/$/, '')}/json`) as CDPTarget[];
-      const target = selectCDPTarget(targets);
-      if (!target || !target.webSocketDebuggerUrl) {
-        throw new Error('No inspectable targets found at CDP endpoint');
+      const base = endpoint.replace(/\/$/, '');
+      // Phase-2 #1: create our own dedicated tab (Target.createTarget) instead of
+      // driving whatever the user currently has open. Also sidesteps the
+      // "Chrome only has about:blank" edge where selectCDPTarget would attach to
+      // (and navigate away) the user's blank tab. Opt out with
+      // OPENCLI_CDP_DEDICATED_TAB=0 to restore phase-1 target reuse.
+      if (dedicatedTabEnabled()) {
+        try {
+          const owned = await createDedicatedTarget(base, opts?.timeout);
+          this._ownedTargetId = owned.targetId;
+          this._cdpHttpBase = base;
+          wsUrl = owned.webSocketDebuggerUrl;
+        } catch (err) {
+          // Dedicated-tab creation is a best-effort enhancement; if the browser
+          // endpoint can't create a target (old Chrome / blocked browser WS),
+          // degrade to the phase-1 reuse path rather than failing the connect.
+          if (process.env.OPENCLI_VERBOSE) {
+            // eslint-disable-next-line no-console
+            console.error('[cdp] dedicated-tab creation failed, reusing an existing target:', err instanceof Error ? err.message : err);
+          }
+          wsUrl = await resolveExistingTargetWs(base);
+        }
+      } else {
+        wsUrl = await resolveExistingTargetWs(base);
       }
-      wsUrl = target.webSocketDebuggerUrl;
     }
 
     return new Promise((resolve, reject) => {
@@ -127,6 +150,13 @@ export class CDPBridge implements IBrowserFactory {
   }
 
   async close(): Promise<void> {
+    // Phase-2 #1: close our dedicated tab so we don't leak a tab on the user's
+    // Chrome. Best-effort (ignore errors); only when we actually created one.
+    if (this._ownedTargetId && this._cdpHttpBase) {
+      await closeDedicatedTarget(this._cdpHttpBase, this._ownedTargetId).catch(() => {});
+      this._ownedTargetId = null;
+      this._cdpHttpBase = null;
+    }
     if (this._ws) {
       this._ws.close();
       this._ws = null;
@@ -551,9 +581,111 @@ function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
+// ─── Phase-2 #1: dedicated-tab helpers ───────────────────────────────────────
+
+const CDP_DEDICATED_TAB_DEFAULT = true;
+
+/** Whether to create a dedicated tab in CDP mode (default on). Opt out with
+ *  OPENCLI_CDP_DEDICATED_TAB=0 / false / off / no to restore phase-1 target reuse. */
+function dedicatedTabEnabled(): boolean {
+  const raw = process.env.OPENCLI_CDP_DEDICATED_TAB;
+  if (raw === undefined || raw.trim() === '') return CDP_DEDICATED_TAB_DEFAULT;
+  const v = raw.trim().toLowerCase();
+  return v !== '0' && v !== 'false' && v !== 'off' && v !== 'no';
+}
+
+/** Resolve the WS URL of the best existing inspectable target (phase-1 behaviour). */
+async function resolveExistingTargetWs(httpBase: string): Promise<string> {
+  const targets = await fetchJsonDirect(`${httpBase}/json`) as CDPTarget[];
+  const target = selectCDPTarget(targets);
+  if (!target || !target.webSocketDebuggerUrl) {
+    throw new Error('No inspectable targets found at CDP endpoint');
+  }
+  return target.webSocketDebuggerUrl;
+}
+
+interface CreatedTarget {
+  targetId: string;
+  webSocketDebuggerUrl: string;
+}
+
+/** Find the page-level WS URL for a freshly created targetId in a /json listing. */
+function pickCreatedTargetWs(targets: Array<CDPTarget & { id?: string }>, targetId: string): string | undefined {
+  return targets.find(t => t.id === targetId && !!t.webSocketDebuggerUrl)?.webSocketDebuggerUrl;
+}
+
+/** Create a dedicated about:blank tab via the browser-level WS (Target.createTarget),
+ *  then resolve its page-level WS URL from /json. */
+async function createDedicatedTarget(httpBase: string, timeoutSec?: number): Promise<CreatedTarget> {
+  const version = await fetchJsonDirect(`${httpBase}/json/version`) as { webSocketDebuggerUrl?: string };
+  const browserWsUrl = version?.webSocketDebuggerUrl;
+  if (!browserWsUrl) {
+    throw new Error('CDP endpoint exposed no browser webSocketDebuggerUrl (launch Chrome with --remote-debugging-port and --remote-allow-origins=*)');
+  }
+  const targetId = await createTargetViaBrowserWs(browserWsUrl, Math.max(1, timeoutSec ?? 10) * 1000);
+  const targets = await fetchJsonDirect(`${httpBase}/json`) as Array<CDPTarget & { id?: string }>;
+  const wsUrl = pickCreatedTargetWs(targets, targetId);
+  if (!wsUrl) {
+    throw new Error(`Created dedicated tab ${targetId} but could not resolve its WebSocket URL from /json`);
+  }
+  return { targetId, webSocketDebuggerUrl: wsUrl };
+}
+
+/** Send Target.createTarget over a short-lived browser-level WS connection. */
+function createTargetViaBrowserWs(browserWsUrl: string, timeoutMs: number): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const ws = new WebSocket(browserWsUrl);
+    let settled = false;
+    const done = (fn: () => void) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try { ws.close(); } catch { /* noop */ }
+      fn();
+    };
+    const timer = setTimeout(() => done(() => reject(new Error('Target.createTarget timed out'))), timeoutMs);
+    ws.on('open', () => {
+      ws.send(JSON.stringify({ id: 1, method: 'Target.createTarget', params: { url: 'about:blank' } }));
+    });
+    ws.on('message', (data: RawData) => {
+      try {
+        const msg = JSON.parse(data.toString());
+        if (msg.id !== 1) return;
+        if (msg.error) done(() => reject(new Error(msg.error.message || 'Target.createTarget failed')));
+        else if (msg.result?.targetId) { const id = msg.result.targetId as string; done(() => resolve(id)); }
+        else done(() => reject(new Error('Target.createTarget returned no targetId')));
+      } catch (err) {
+        done(() => reject(err instanceof Error ? err : new Error(String(err))));
+      }
+    });
+    ws.on('error', (err: Error) => done(() => reject(err)));
+  });
+}
+
+/** Close a tab by id via the stable /json/close/<id> HTTP endpoint (best-effort). */
+function closeDedicatedTarget(httpBase: string, targetId: string): Promise<void> {
+  return new Promise((resolve) => {
+    try {
+      const parsed = new URL(`${httpBase}/json/close/${targetId}`);
+      const req = (parsed.protocol === 'https:' ? httpsRequest : httpRequest)(parsed, (res) => {
+        res.resume();
+        res.on('end', () => resolve());
+        res.on('error', () => resolve());
+      });
+      req.on('error', () => resolve());
+      req.setTimeout(3000, () => { try { req.destroy(); } catch { /* noop */ } resolve(); });
+      req.end();
+    } catch {
+      resolve();
+    }
+  });
+}
+
 export const __test__ = {
   selectCDPTarget,
   scoreCDPTarget,
+  dedicatedTabEnabled,
+  pickCreatedTargetWs,
 };
 
 function fetchJsonDirect(url: string): Promise<unknown> {

@@ -26,7 +26,7 @@ vi.mock('./cdp.js', async (importActual) => {
   return { ...actual, CDPBridge: CDPBridgeMock };
 });
 
-import { BrowserBridge, cdpFallbackEnabled, probeCdpEndpoint, resolveCdpEndpoint } from './bridge.js';
+import { BrowserBridge, cdpFallbackEnabled, probeCdpEndpoint, resolveCdpEndpoint, extensionWaitMs, CDP_FALLBACK_EXTENSION_GRACE_MS } from './bridge.js';
 
 const NO_EXTENSION = {
   state: 'no-extension',
@@ -141,5 +141,19 @@ describe('BrowserBridge — direct-CDP fallback', () => {
     expect(bridge.transport).toBe('extension');
     expect(cdpConnect).not.toHaveBeenCalled();
     expect(page).toBeDefined();
+  });
+});
+
+describe('extensionWaitMs (phase-2 #2)', () => {
+  it('uses the full timeout when no CDP fallback is reachable', () => {
+    expect(extensionWaitMs(10_000, false)).toBe(10_000);
+  });
+
+  it('caps the wait to the grace window when a CDP fallback is reachable', () => {
+    expect(extensionWaitMs(10_000, true)).toBe(CDP_FALLBACK_EXTENSION_GRACE_MS);
+  });
+
+  it('never waits longer than the caller-requested timeout', () => {
+    expect(extensionWaitMs(500, true)).toBe(500);
   });
 });

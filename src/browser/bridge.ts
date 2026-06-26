@@ -85,7 +85,7 @@ export class BrowserBridge implements IBrowserFactory {
       if (!opts.session?.trim()) throw new Error('Browser session is required');
 
       try {
-        await this._ensureDaemon(opts.timeout, contextId);
+        await this._ensureDaemon(opts, contextId);
       } catch (err) {
         // Extension unavailable (not installed / disabled / crashed) → try the
         // direct-CDP fallback before giving up, so browser commands keep working.
@@ -162,7 +162,8 @@ export class BrowserBridge implements IBrowserFactory {
     this._state = 'closed';
   }
 
-  private async _ensureDaemon(timeoutSeconds?: number, contextId?: string): Promise<void> {
+  private async _ensureDaemon(opts: BrowserConnectOpts, contextId?: string): Promise<void> {
+    const timeoutSeconds = opts.timeout;
     const effectiveSeconds = (timeoutSeconds && timeoutSeconds > 0) ? timeoutSeconds : Math.ceil(DAEMON_SPAWN_TIMEOUT / 1000);
     const timeoutMs = effectiveSeconds * 1000;
 
@@ -244,7 +245,14 @@ export class BrowserBridge implements IBrowserFactory {
         process.stderr.write('⏳ Waiting for Chrome/Chromium extension to connect...\n');
         process.stderr.write('   Make sure Chrome or Chromium is open and the OpenCLI extension is enabled.\n');
       }
-      if (await this._pollUntilReady(timeoutMs, contextId)) return;
+      // Phase-2 #2: if a direct-CDP fallback is reachable, don't burn the full
+      // connect timeout waiting for an extension that may be down — give it a
+      // short grace window then fail fast so connect() degrades to CDP quickly.
+      // The extension still wins if it connects within the grace; with no
+      // fallback reachable we keep the full timeout (give the extension max time).
+      const fallbackReachable = cdpFallbackEnabled(opts) && await probeCdpEndpoint(resolveCdpEndpoint(opts));
+      const extWaitMs = extensionWaitMs(timeoutMs, fallbackReachable);
+      if (await this._pollUntilReady(extWaitMs, contextId)) return;
       const finalHealth = await getDaemonHealth({ contextId });
       if (finalHealth.state === 'profile-required') {
         throw new BrowserConnectError(
@@ -336,6 +344,24 @@ export function cdpFallbackEnabled(opts: BrowserConnectOpts): boolean {
   if (opts.cdpFallback === false) return false;
   if (opts.cdpFallback === true) return true;
   return process.env.OPENCLI_CDP_FALLBACK !== '0';
+}
+
+/**
+ * Phase-2 #2: grace window (ms) to wait for the extension before fast-failing to
+ * the CDP fallback, when a CDP endpoint is reachable. Short enough to degrade
+ * quickly when the extension is truly down, long enough that a mid-handshake
+ * extension still wins.
+ */
+export const CDP_FALLBACK_EXTENSION_GRACE_MS = 2000;
+
+/**
+ * How long to wait for the extension in the no-extension state: a short grace
+ * window when a CDP fallback is reachable (fail fast → degrade to CDP), else the
+ * full connect timeout (no fallback, so give the extension maximum time).
+ */
+export function extensionWaitMs(fullTimeoutMs: number, cdpFallbackReachable: boolean): number {
+  if (!cdpFallbackReachable) return fullTimeoutMs;
+  return Math.min(fullTimeoutMs, CDP_FALLBACK_EXTENSION_GRACE_MS);
 }
 
 /** Resolve the CDP endpoint for the fallback: explicit opt > OPENCLI_CDP_ENDPOINT > default (9222). */

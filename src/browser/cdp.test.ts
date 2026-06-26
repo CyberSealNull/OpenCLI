@@ -36,7 +36,7 @@ vi.mock('ws', () => ({
   WebSocket: MockWebSocket,
 }));
 
-import { CDPBridge } from './cdp.js';
+import { CDPBridge, __test__ } from './cdp.js';
 
 describe('CDPBridge cookies', () => {
   beforeEach(() => {
@@ -95,5 +95,43 @@ describe('CDPBridge cookies', () => {
       ['Page.handleJavaScriptDialog', { accept: true, promptText: 'ok' }],
       ['Page.getLayoutMetrics', {}],
     ]);
+  });
+});
+
+describe('dedicatedTabEnabled (phase-2 #1)', () => {
+  beforeEach(() => vi.unstubAllEnvs());
+
+  it('defaults to on when unset', () => {
+    expect(__test__.dedicatedTabEnabled()).toBe(true);
+  });
+
+  it('stays on for an explicit truthy value', () => {
+    vi.stubEnv('OPENCLI_CDP_DEDICATED_TAB', '1');
+    expect(__test__.dedicatedTabEnabled()).toBe(true);
+  });
+
+  for (const off of ['0', 'false', 'off', 'no', 'FALSE']) {
+    it(`opts out for "${off}"`, () => {
+      vi.stubEnv('OPENCLI_CDP_DEDICATED_TAB', off);
+      expect(__test__.dedicatedTabEnabled()).toBe(false);
+    });
+  }
+});
+
+describe('pickCreatedTargetWs (phase-2 #1)', () => {
+  it('returns the ws url of the matching target id', () => {
+    const targets = [
+      { id: 'A', type: 'page', url: 'about:blank', webSocketDebuggerUrl: 'ws://x/A' },
+      { id: 'B', type: 'page', url: 'https://e.com', webSocketDebuggerUrl: 'ws://x/B' },
+    ];
+    expect(__test__.pickCreatedTargetWs(targets, 'B')).toBe('ws://x/B');
+  });
+
+  it('returns undefined when the target id is absent', () => {
+    expect(__test__.pickCreatedTargetWs([{ id: 'A', webSocketDebuggerUrl: 'ws://x/A' }], 'Z')).toBeUndefined();
+  });
+
+  it('skips a matching id that has no webSocketDebuggerUrl', () => {
+    expect(__test__.pickCreatedTargetWs([{ id: 'A' }], 'A')).toBeUndefined();
   });
 });

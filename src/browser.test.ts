@@ -163,7 +163,7 @@ describe('BrowserBridge state', () => {
 
     const bridge = new BrowserBridge();
 
-    await expect(bridge.connect({ timeout: 0.1 })).rejects.toThrow('Browser Bridge extension not connected');
+    await expect(bridge.connect({ session: 'test', timeout: 0.1, cdpFallback: false })).rejects.toThrow('Browser Bridge extension not connected');
   });
 
   it('attempts stale daemon replacement when daemonVersion is missing', async () => {
@@ -186,7 +186,7 @@ describe('BrowserBridge state', () => {
 
     const bridge = new BrowserBridge();
 
-    await expect(bridge.connect({ timeout: 0.1 })).rejects.toThrow('Stale daemon could not be replaced');
+    await expect(bridge.connect({ session: 'test', timeout: 0.1, cdpFallback: false })).rejects.toThrow('Stale daemon could not be replaced');
   });
 
   it('attempts stale daemon replacement when daemonVersion mismatches', async () => {
@@ -208,7 +208,7 @@ describe('BrowserBridge state', () => {
 
     const bridge = new BrowserBridge();
 
-    await expect(bridge.connect({ timeout: 0.1 })).rejects.toThrow('Stale daemon could not be replaced');
+    await expect(bridge.connect({ session: 'test', timeout: 0.1, cdpFallback: false })).rejects.toThrow('Stale daemon could not be replaced');
   });
 
   it('attempts stale daemon replacement even when extension is connected', async () => {
@@ -230,7 +230,7 @@ describe('BrowserBridge state', () => {
 
     const bridge = new BrowserBridge();
 
-    await expect(bridge.connect({ timeout: 0.1 })).rejects.toThrow('Stale daemon could not be replaced');
+    await expect(bridge.connect({ session: 'test', timeout: 0.1, cdpFallback: false })).rejects.toThrow('Stale daemon could not be replaced');
   });
 
   it('falls back to SIGKILL when stale daemon refuses graceful shutdown', async () => {
@@ -258,7 +258,7 @@ describe('BrowserBridge state', () => {
     // We expect the stale-daemon path to succeed and then continue into the
     // no-extension wait (which times out with `timeout: 0.1`), producing the
     // extension-not-connected error rather than the stale-daemon error.
-    await expect(bridge.connect({ timeout: 0.1 })).rejects.toThrow('Browser Bridge extension not connected');
+    await expect(bridge.connect({ session: 'test', timeout: 0.1, cdpFallback: false })).rejects.toThrow('Browser Bridge extension not connected');
     expect(killSpy).toHaveBeenCalledWith(99999, 'SIGKILL');
   });
 
@@ -285,7 +285,7 @@ describe('BrowserBridge state', () => {
 
     const bridge = new BrowserBridge();
 
-    await expect(bridge.connect({ timeout: 0.1 })).rejects.toThrow('Stale daemon could not be replaced');
+    await expect(bridge.connect({ session: 'test', timeout: 0.1, cdpFallback: false })).rejects.toThrow('Stale daemon could not be replaced');
   });
 });
 
